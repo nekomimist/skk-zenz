@@ -242,7 +242,7 @@ is in `ROADMAP.md` (Phase 6).
   learned as usual.
 
 #### Learning from choices against reranking
-A word zenz finds unlikely (a name, a preferred variant such as 稼動) would
+For `promote` and `mix`, a word zenz finds unlikely (a name, a preferred variant such as 稼動) would
 otherwise sink below zenz's favorite on every conversion: SKK puts the
 confirmed word back at the head of the personal dictionary, and reranking
 pushes it down again. `skk-zenz-rerank-learn` (default t) corrects this with
@@ -276,6 +276,49 @@ user can predict the result.
   okurigana. They are read from `skk-zenz-rerank-learn-file` on first use
   and written back on every change (changes are rare), as a `lisp-data`
   list of (READING TEXT . GAP). nil keeps them in memory only.
+
+#### Contextual dictionary ranking
+
+`contextual` uses the existing protocol 2 `score` operation. The client
+always keeps the dictionary head and reserves slots for recently confirmed
+texts that the current dictionary searches still return. It fills the other
+slots in dictionary order, up to the configured limit (protocol maximum 64).
+It scores each distinct text once, strips annotations, and scores okurigana
+with the stem. An unscorable dictionary head retains its place.
+
+For a contextual score vector `z` and its empty-context counterpart `z0`:
+
+- The profile identifying this use is `P = softmax(z)` over finite scores.
+  Empty left and right context gives an absent profile.
+- Give the model two votes distributed as
+  `softmax(z - 0.5*z0 + threshold*is_dictionary_head)`. Compare profiles
+  by total variation over the union of candidate texts; missing texts
+  have zero mass. An absent profile counts as distant.
+- Each of the four closest confirmations within distance 0.25 adds one
+  vote to its confirmed word. More recent examples win distance ties.
+  Distant examples contribute 0.25 each up to **one vote total**, divided
+  proportionally among their confirmed words. Only current, scored words
+  receive votes. Promote the winner alone, breaking ties in dictionary order.
+- Cache empty-context scores per running server, full reading and scored
+  text. Request missing scores together. Both calls share the rerank
+  timeout after startup. On partial failure, promote using raw scores.
+  If contextual scoring fails, keep dictionary order. With usage logging
+  enabled, `rerank.ms` includes both requests and `baseline` is `ok` or
+  `raw` when a winner was computed.
+
+Each successful dictionary confirmation, including the first candidate
+or a dictionary word outside the scoring window, supplies one example.
+DDSKK's confirmation finalizer records its choice for undo; tie the
+example ID to that confirmation. Retract it on successful DDSKK undo.
+The last 32 examples per scoring model, DDSKK key and typed okurigana
+hold the chosen text and the unadjusted profile. The source sentence is
+never written to this history.
+
+Use the legacy learning file path plus `.contextual` for the versioned
+history. No conversion of legacy score gaps is needed. A nil file uses
+memory only. Disabling learning skips both history lookup and recording.
+Idle and exit saves merge pending example additions and retractions with
+the current file under lock and replace it by rename.
 
 ### Learning
 - Words confirmed from candidates for long readings (trigger a) are not

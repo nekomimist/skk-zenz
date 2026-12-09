@@ -60,10 +60,10 @@ test-cpp: build
 
 compile: $(DDSKK_DIR)
 	$(EMACS_BATCH) --eval '(setq byte-compile-error-on-warn t)' \
-		-f batch-byte-compile skk-zenz.el
+		-f batch-byte-compile skk-zenz-contextual.el skk-zenz.el
 
 test-elisp: compile
 	$(EMACS_BATCH) -l tests/skk-zenz-test.el -f ert-run-tests-batch-and-exit
 
 clean:
-	rm -rf $(BUILD_DIR) $(DIST_BUILD_DIR) $(DIST_DIR) skk-zenz.elc
+	rm -rf $(BUILD_DIR) $(DIST_BUILD_DIR) $(DIST_DIR) skk-zenz.elc skk-zenz-contextual.elc

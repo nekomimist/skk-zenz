@@ -47,6 +47,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
+(require 'skk-zenz-contextual)
 
 (defgroup skk-zenz nil
   "Kana-kanji conversion with the zenz language model."
@@ -177,13 +178,17 @@ before enabling the mode."
 beats that of the first candidate by more than
 `skk-zenz-rerank-threshold'; the other candidates keep their order.
 `mix' sorts candidates by zenz score minus `skk-zenz-rerank-weight' times
-log(1 + dictionary rank)."
+log(1 + dictionary rank).
+`contextual' promotes one word using calibrated scores and past choices
+in similar contexts."
   :type '(choice (const :tag "Promote the best candidate" promote)
-                 (const :tag "Sort by score and rank" mix)))
+                 (const :tag "Sort by score and rank" mix)
+                 (const :tag "Learn choices in context" contextual)))
 
 (defcustom skk-zenz-rerank-threshold 1.0
   "Log-probability margin needed to promote a candidate.
-Used when `skk-zenz-rerank-method' is `promote'.  Larger values change
+In `contextual' this is the head candidate's log-score bonus.
+For either promotion method, larger values change
 the first candidate less often."
   :type 'number)
 
@@ -194,25 +199,27 @@ Larger values keep candidates closer to dictionary order."
 
 (defcustom skk-zenz-rerank-limit 20
   "Number of leading dictionary candidates that zenz scores.
-Later candidates keep their positions."
+Contextual ranking can reserve slots for previously confirmed words."
   :type 'natnum)
 
 (defcustom skk-zenz-rerank-timeout 0.3
-  "Seconds to wait for scores before keeping dictionary order."
+  "Seconds to wait for scores after startup, shared by contextual requests."
   :type 'number)
 
 (defcustom skk-zenz-rerank-learn t
-  "If non-nil, reranking learns from words confirmed against it.
+  "If non-nil, reranking learns from confirmed dictionary choices.
 When the confirmed word is not the first candidate after reranking and
 zenz scored it below its best candidate, the difference is stored for
 the reading, and later reranks of the reading add it to the word's score.
-Each reading keeps one such word.  Confirming another candidate that was
-not first replaces or forgets it.  See `skk-zenz-rerank-learn-file'."
+In `contextual', learn all confirmed dictionary choices instead.
+The other methods keep one such word per reading.  Choosing another
+candidate replaces or forgets it.  See `skk-zenz-rerank-learn-file'."
   :type 'boolean)
 
 (defcustom skk-zenz-rerank-learn-file (locate-user-emacs-file "skk-zenz-rerank.eld")
   "File that keeps what `skk-zenz-rerank-learn' learned, or nil.
-If nil, learned words are forgotten when Emacs exits."
+Contextual history uses the same path with a .contextual suffix.
+If nil, both methods keep their data in memory only."
   :type '(choice (const :tag "Do not save" nil) file))
 
 (defcustom skk-zenz-timeout 1.0
@@ -270,6 +277,15 @@ Used to decide whether a confirmed word is learned.")
 TOP is the text of the first candidate after reranking, and SCORES an
 alist of (TEXT . SCORE) with zenz scores before any boost.  Used by
 `skk-zenz-rerank-learn'.")
+
+(defvar-local skk-zenz--context-pending nil
+  "Contextual search awaiting confirmation: (STORE KEY PROFILE WORDS).")
+
+(defvar-local skk-zenz--context-undo nil
+  "Last learned event and its DDSKK undo identity: (HENKAN-LIST STORE KEY ID).")
+
+(defvar skk-zenz--undoing nil
+  "Event ID temporarily omitted from voting during a DDSKK undo.")
 
 (defvar skk-zenz--boosts nil
   "Learned boosts as a hash table from reading to (TEXT . GAP), or nil.
@@ -581,10 +597,24 @@ Run from `skk-mode-hook'; see `skk-zenz-auto-install'."
             skk-zenz-server-args
             (and model (list "--model" (expand-file-name model))))))
 
+(defun skk-zenz--scoring-model (command)
+  "Identify the server and model at launch time from COMMAND."
+  (let ((model (getenv "ZENZ_MODEL")))
+    (cl-loop for (arg value) on (cdr command)
+             when (equal arg "--model") do (setq model value))
+    (let ((files (mapcar (lambda (name)
+                           (when name
+                             (let ((attr (file-attributes name)))
+                               (list (expand-file-name name) (file-attribute-size attr)
+                                     (file-attribute-modification-time attr)))))
+                         (list (car command) model))))
+      (secure-hash 'sha256 (prin1-to-string files)))))
+
 (defun skk-zenz--start ()
   "Start `zenz-server' without waiting for it to become ready."
   (let ((stderr (get-buffer-create " *zenz-server stderr*"))
-        (buffer (get-buffer-create " *zenz-server*")))
+        (buffer (get-buffer-create " *zenz-server*"))
+        (command (skk-zenz--command)))
     (with-current-buffer stderr (erase-buffer))
     (with-current-buffer buffer (erase-buffer))
     (setq skk-zenz--ready nil)
@@ -592,13 +622,15 @@ Run from `skk-mode-hook'; see `skk-zenz-auto-install'."
     (setq skk-zenz--process
           (make-process :name "zenz-server"
                         :buffer buffer
-                        :command (skk-zenz--command)
+                        :command command
                         :connection-type 'pipe
                         :coding 'utf-8-unix
                         :noquery t
                         :stderr stderr
                         :filter #'skk-zenz--filter
-                        :sentinel #'skk-zenz--sentinel))))
+                        :sentinel #'skk-zenz--sentinel))
+    (process-put skk-zenz--process 'skk-zenz-model (skk-zenz--scoring-model command))
+    skk-zenz--process))
 
 (defun skk-zenz--filter (proc string)
   "Collect output STRING from PROC and handle each complete line."
@@ -727,12 +759,14 @@ decode it so the process coding system encodes it exactly once."
 
 ;; `skk-zenz--call' clears responses it did not ask for, so callers must
 ;; not nest requests.
-(defun skk-zenz--call (request timeout)
+(defun skk-zenz--call (request timeout &optional ready)
   "Send REQUEST to the server and wait up to TIMEOUT seconds for the reply.
 REQUEST is an alist of request fields other than `id'.  Return the
-response as an alist, or nil on failure, timeout, or an error response."
+response as an alist, or nil on failure, timeout, or an error response.
+READY, when supplied, is the already running server process."
   (setq skk-zenz--last-call (list :status 'unavailable :ms 0))
-  (when-let* ((proc (skk-zenz--ensure-process)))
+  (when-let* ((proc (or ready (skk-zenz--ensure-process)))
+              ((process-live-p proc)))
     (let* ((id (setq skk-zenz--next-id (1+ skk-zenz--next-id)))
            (line (skk-zenz--json-encode (cons (cons 'id id) request)))
            (start (float-time))
@@ -743,7 +777,7 @@ response as an alist, or nil on failure, timeout, or an error response."
       (while (and (not (setq response (gethash id skk-zenz--responses)))
                   (process-live-p proc)
                   (< (float-time) deadline))
-        (accept-process-output proc 0.01 nil t))
+        (accept-process-output proc (max 0 (min 0.01 (- deadline (float-time)))) nil t))
       ;; Requests are sequential, so anything else here is a late reply.
       (clrhash skk-zenz--responses)
       (setq skk-zenz--last-call
@@ -787,14 +821,15 @@ Return a list of strings, or nil on failure or timeout."
             (plist-put skk-zenz--last-call :dropped (- (length candidates) (length kept))))
       (seq-filter #'stringp kept))))
 
-(defun skk-zenz--score (kana left right texts)
+(defun skk-zenz--score (kana left right texts &optional timeout ready)
   "Return zenz scores of TEXTS as conversions of KANA in context.
 LEFT and RIGHT are the context.  The result lists one log-probability per
-text, in order, or is nil on failure or timeout."
+text, in order, or is nil on failure or timeout.
+TIMEOUT overrides the scoring wait; READY is an already started server."
   (when-let* ((response (skk-zenz--call
                          `((op . "score") (kana . ,kana) (left . ,left) (right . ,right)
                            (candidates . ,(vconcat texts)))
-                         skk-zenz-rerank-timeout))
+                         (or timeout skk-zenz-rerank-timeout) ready))
               (scores (alist-get 'scores response)))
     (when (= (length scores) (length texts))
       ;; The server writes an infinite score as null.
@@ -936,7 +971,7 @@ Annotations are removed.  Lisp forms, which SKK evaluates, are not scored."
       (unless (or (string-empty-p text)
                   (skk-lisp-prog-p text)
                   (string-match-p "\n" text))
-        text))))
+        (substring-no-properties text)))))
 
 (defun skk-zenz--rerank-words (words scores)
   "Return WORDS reordered by SCORES, following `skk-zenz-rerank-method'.
@@ -973,7 +1008,7 @@ positions."
              (cons best (seq-remove (lambda (word) (eq word best)) words))
            words))))))
 
-(defun skk-zenz--rerank (key words)
+(defun skk-zenz--rerank-legacy (key words)
   "Return dictionary candidates WORDS for reading KEY reordered by zenz.
 Return WORDS unchanged if KEY is not eligible or scoring fails."
   (if-let* (((cdr words))
@@ -1022,6 +1057,102 @@ Return WORDS unchanged if KEY is not eligible or scoring fails."
             (skk-zenz--log "reranked %s: %S" key (seq-take result 5)))
           result))
     words))
+
+(defun skk-zenz--neutral-scores (proc kana texts raw empty deadline)
+  "Get neutral scores for KANA and TEXTS from PROC before DEADLINE.
+When EMPTY, RAW already contains the requested scores."
+  (let ((cache (or (process-get proc 'skk-zenz-neutral)
+                   (let ((table (make-hash-table :test #'equal)))
+                     (process-put proc 'skk-zenz-neutral table)
+                     table))))
+    (if empty
+        (cl-mapc (lambda (text score) (puthash (cons kana text) score cache)) texts raw)
+      (let ((missing (seq-remove (lambda (text) (gethash (cons kana text) cache)) texts))
+            (remaining (- deadline (float-time))))
+        (when (and missing (> remaining 0))
+          (let ((scores (skk-zenz--score kana "" "" missing remaining proc)))
+            (cl-mapc (lambda (text score) (puthash (cons kana text) score cache))
+                     missing scores)))))
+    (mapcar (lambda (text) (gethash (cons kana text) cache)) texts)))
+
+(defun skk-zenz--context-score (proc reading pool history)
+  "Score POOL for READING using PROC and HISTORY.
+Return (BEST PROFILE) when the head and a rival could be scored.
+Record the total scoring time in `skk-zenz--last-call'."
+  (let* ((kana (car reading))
+         (okuri (cdr reading))
+         (texts (mapcar (lambda (word) (concat word okuri)) pool))
+         (left (skk-zenz--left-context))
+         (right (skk-zenz--right-context (length okuri)))
+         (empty (and (string-empty-p left) (string-empty-p right)))
+         (start (float-time))
+         (deadline (+ start skk-zenz-rerank-timeout))
+         (raw (skk-zenz--score kana left right texts skk-zenz-rerank-timeout proc))
+         (scores (seq-filter (lambda (pair) (> (cdr pair) -1.0e+INF))
+                             (cl-mapcar #'cons pool raw))))
+    (when (and (cdr scores) (equal (caar scores) (car pool)))
+      (let* ((profile (unless empty (skk-zenz--distribution scores)))
+             (neutral (skk-zenz--neutral-scores proc kana texts raw empty deadline))
+             (by-text (cl-mapcar #'cons pool neutral))
+             (aligned (mapcar (lambda (pair) (cdr (assoc (car pair) by-text))) scores))
+             (complete (seq-every-p (lambda (x) (and x (> x -1.0e+INF))) aligned))
+             (best (if complete
+                       (skk-zenz--context-winner scores aligned
+                                                 skk-zenz-rerank-threshold profile history)
+                     (car (skk-zenz--rerank-words (mapcar #'car scores) scores)))))
+        (setq skk-zenz--last-call (list :status 'ok :ms (round (* 1000 (- (float-time) start)))
+                                        :baseline (if complete 'ok 'raw)))
+        (list best profile)))))
+
+(defun skk-zenz--context-rerank (key reading words)
+  "Rank dictionary WORDS for KEY and its validated READING with history."
+  (if-let* (((skk-zenz--scorable-text (car words)))
+            ((>= skk-zenz-rerank-limit 2))
+            (all (delete-dups (delq nil (mapcar #'skk-zenz--scorable-text words))))
+            ((cdr all))
+            (proc (skk-zenz--ensure-process)))
+      (let* ((store (and skk-zenz-rerank-learn
+                         (condition-case err
+                             (skk-zenz--history-store skk-zenz-rerank-learn-file)
+                           (error (message "skk-zenz: %s" (error-message-string err))
+                                  nil))))
+             (group (and store (list (or (process-get proc 'skk-zenz-model)
+                                         ;; The server may predate reloading the client.
+                                         (skk-zenz--scoring-model (process-command proc)))
+                                     (substring-no-properties key)
+                                     (substring-no-properties (cdr reading)))))
+             (examples (and store (gethash group (skk-zenz--history-store-table store))))
+             (history (if skk-zenz--undoing
+                          (cl-remove skk-zenz--undoing examples :test #'equal :key #'car)
+                        examples))
+             (pool (skk-zenz--context-pool all history skk-zenz-rerank-limit))
+             (choice (skk-zenz--context-score proc reading pool history))
+             (best (and choice (seq-find (lambda (w) (equal (skk-zenz--scorable-text w)
+                                                            (car choice)))
+                                         words)))
+             (result (if (and best (not (eq best (car words))))
+                         (cons best (remq best words))
+                       words)))
+        ;; DDSKK can destructively remove the confirmed word from its list.
+        (when (and choice store)
+          (setq skk-zenz--context-pending (list store group (cadr choice) (copy-sequence words))))
+        (when skk-zenz-log-file
+          (skk-zenz--note key :rerank
+                          `(:before ,(mapcar #'skk-zenz--word-text words)
+                            :after ,(mapcar #'skk-zenz--word-text result)
+                            ,@skk-zenz--last-call)))
+        result)
+    words))
+
+(defun skk-zenz--rerank (key words)
+  "Rerank dictionary WORDS for KEY with the configured method."
+  (setq skk-zenz--context-pending nil
+        skk-zenz--last-rerank nil)
+  (if (eq skk-zenz-rerank-method 'contextual)
+      (if-let* ((reading (skk-zenz--rerank-reading key)))
+          (skk-zenz--context-rerank key reading words)
+        words)
+    (skk-zenz--rerank-legacy key words)))
 
 ;;;###autoload
 (defun skk-zenz-rerank-search (programs)
@@ -1177,6 +1308,43 @@ as `:before' advice on `skk-kakutei'."
          (message "skk-zenz: cannot learn from the choice: %s" (error-message-string err)))))
     (setq skk-zenz--last-rerank nil)))
 
+(defun skk-zenz--context-confirm (original &optional word)
+  "Run ORIGINAL and learn a completed DDSKK confirmation of WORD."
+  (let ((pending (and (eq skk-henkan-mode 'active) skk-zenz--context-pending))
+        (old (skk-get-last-henkan-datum 'henkan-list))
+        (key skk-henkan-key)
+        (okuri (or skk-henkan-okurigana "")))
+    (setq skk-zenz--context-pending nil)
+    (prog1 (funcall original word)
+      (let ((new (skk-get-last-henkan-datum 'henkan-list)))
+        (unless (eq old new)
+          (setq skk-zenz--context-undo nil)
+          (pcase-let ((`(,store ,group ,profile ,words) pending))
+            (when (and store skk-zenz-rerank-learn
+                       (eq skk-zenz-rerank-method 'contextual)
+                       (equal (cdr group) (list key okuri))
+                       (stringp word) (member word words))
+              (when-let* ((text (skk-zenz--scorable-text word)))
+                (let ((id (list (float-time) (emacs-pid) (cl-incf skk-zenz--history-serial))))
+                  (skk-zenz--change-example store group (list id text profile))
+                  (setq skk-zenz--context-undo (list new store group id)))))))))))
+
+(defun skk-zenz--context-undo (original)
+  "Run DDSKK undo ORIGINAL and retract the corresponding confirmation."
+  (pcase-let* ((`(,identity ,store ,group ,id) skk-zenz--context-undo)
+               (skk-zenz--undoing (and (eq identity (skk-get-last-henkan-datum 'henkan-list)) id)))
+    (if (null skk-zenz--undoing)
+        (funcall original)
+      (let (finished)
+        (unwind-protect
+            (prog1 (funcall original)
+              (setq finished t)
+              (skk-zenz--change-example store group (list id nil nil))
+              (when (equal id (nth 3 skk-zenz--context-undo))
+                (setq skk-zenz--context-undo nil)))
+          ;; DDSKK confirms again when undo signals an error or quit.
+          (unless finished (setq skk-zenz--context-pending nil)))))))
+
 ;;; Usage log
 
 (defun skk-zenz--word-text (word)
@@ -1196,12 +1364,14 @@ Do nothing unless `skk-zenz-log-file' is non-nil."
 Used as `:before' advice on `skk-henkan'."
   (unless skk-henkan-list
     (setq skk-zenz--usage nil
-          skk-zenz--last-rerank nil)))
+          skk-zenz--last-rerank nil
+          skk-zenz--context-pending nil)))
 
 (defun skk-zenz--note-registration (word)
   "Record WORD registered in the minibuffer and return it.
 Used as `:filter-return' advice on `skk-henkan-in-minibuff'."
   (when (stringp word)
+    (setq skk-zenz--context-pending nil)
     (skk-zenz--note skk-henkan-key :registered word))
   word)
 
@@ -1242,6 +1412,8 @@ Used as `:filter-return' advice on `skk-henkan-in-minibuff'."
                             (top . ,(vconcat (seq-take after 5)))
                             (rank-before . ,(skk-zenz--rank text before))
                             (rank-after . ,(skk-zenz--rank text after))
+                            ,@(when-let* ((baseline (plist-get rerank :baseline)))
+                                `((baseline . ,(symbol-name baseline))))
                             (boost . ,(or (plist-get rerank :boost) :null))))))))))
 
 (defun skk-zenz--log-confirmation (&optional _arg word)
@@ -1285,7 +1457,9 @@ by zenz."
         (advice-add 'skk-henkan :before #'skk-zenz--reset-usage)
         (advice-add 'skk-henkan-in-minibuff :filter-return #'skk-zenz--note-registration)
         (advice-add 'skk-kakutei :before #'skk-zenz--log-confirmation)
-        (advice-add 'skk-kakutei :before #'skk-zenz--record-choice))
+        (advice-add 'skk-kakutei :before #'skk-zenz--record-choice)
+        (advice-add 'skk-kakutei-initialize :around #'skk-zenz--context-confirm)
+        (advice-add 'skk-undo-kakutei-subr :around #'skk-zenz--context-undo))
     (setq skk-search-prog-list
           (skk-zenz--unwrap-dictionaries
            (seq-remove (lambda (form)
@@ -1299,6 +1473,9 @@ by zenz."
     (advice-remove 'skk-henkan-in-minibuff #'skk-zenz--note-registration)
     (advice-remove 'skk-kakutei #'skk-zenz--log-confirmation)
     (advice-remove 'skk-kakutei #'skk-zenz--record-choice)
+    (advice-remove 'skk-kakutei-initialize #'skk-zenz--context-confirm)
+    (advice-remove 'skk-undo-kakutei-subr #'skk-zenz--context-undo)
+    (skk-zenz--flush-history)
     (skk-zenz-stop)))
 
 (provide 'skk-zenz)

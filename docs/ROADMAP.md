@@ -300,6 +300,27 @@ then SKK-JISYO.L; SKK's learning simulated):
 - Caveats: the uses are hand-written and few, and each case starts with the
   user's word already in the personal dictionary.
 
+## Phase 9: Contextual dictionary ranking
+
+- [x] Add the opt-in `contextual` method with a shared scoring deadline,
+      cached empty-context scores and bounded confirmation votes.
+- [x] Learn dictionary choices, including the head, and retract DDSKK
+      undo events. Keep history separate from the Phase 8 score gaps.
+- [x] Replay the Phase 8 cases and 32 additional ordinary-word controls
+      (`scripts/eval_rerank_learn.py --jisyo SKK-JISYO.L --controls`).
+
+| Method | Personal top-1 | Extra SPC | Rival top-1 | General top-1 |
+|---|---:|---:|---:|---:|
+| promote θ=1 + learn | 34/53 | 19 | 9/10 | 29/32 |
+| contextual | 41/53 | 12 | 9/10 | 30/32 |
+
+The model was zenz v3.2 small Q5_K_M. All examples are hand-written.
+The 32 controls start with an empty personal dictionary for each reading.
+With the server ready and four threads, the Emacs reranker took 86 ms
+median (90 ms p95) for 20 candidates for ゆうき with an empty score cache,
+and 46 ms (50 ms p95) with cached neutral scores, 28 runs each.
+Long-term accuracy during interactive use remains to be evaluated.
+
 ## Later
 - Linux ARM64 support.
 - Okuri-ari conversion by zenz (candidates beyond the dictionary).

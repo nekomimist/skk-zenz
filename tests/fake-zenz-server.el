@@ -88,6 +88,8 @@
            (if (equal op "score")
                (progn
                  (fake-zenz--log-score kana left texts)
+                 (when (and (getenv "FAKE_ZENZ_SLOW_NEUTRAL") (equal left ""))
+                   (sleep-for 1))
                  (fake-zenz--print `((id . ,id) (scores . ,(fake-zenz--scores texts)))))
              (let ((candidates (fake-zenz--candidates kana left right n)))
                (fake-zenz--print
