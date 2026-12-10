@@ -222,6 +222,16 @@ python3 scripts/usage_report.py ~/.skk-zenz-usage.jsonl --examples
 
 `--examples` を付けると、zenz の 1 番目の候補で確定しなかった変換を一覧にします。
 
+`contextual` で選び直した語や、同じ読みで複数の語を使い分けた例は、次のコマンドで探せます。
+
+```sh
+python3 scripts/usage_report.py ~/.skk-zenz-usage.jsonl --rerank-cases contextual
+```
+
+読みと送り仮名ごとに、先頭候補、確定語、並べ替え前後の順位（1 位から）、確定回数を表示します。
+`contextual` は文脈なしの採点にも成功した変換に絞ります。
+以前のログやほかの方式も含めるには、`--rerank-cases all` を指定してください。
+
 ### うまく動かないとき
 
 - サーバやモデルが見つからないときや、サーバのプロトコルのバージョンが合わないときは、`M-x skk-zenz-install` でダウンロードしてください。ソースからビルドしたサーバを使っている場合は、`make build` でビルドし直してください。

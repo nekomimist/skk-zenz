@@ -360,6 +360,13 @@ sent anywhere. `scripts/usage_report.py` summarizes it.
   the number of candidates, the first five after reranking, the confirmed
   word's rank before and after, and the boosted word (null if none).
 - The context is not recorded; readings and words are.
+- `scripts/usage_report.py --rerank-cases contextual` groups dictionary
+  confirmations by key and okurigana. It reports readings with a missed
+  first choice or multiple confirmed words, including the successful
+  choices for those readings. It requires `rerank.status=ok`, a rank on
+  both sides, and `baseline=ok`. The `all` scope also includes raw-score
+  fallbacks and records without a baseline field. Reported ranks start
+  at one; the log stores zero-based ranks.
 - Data is collected per conversion in a buffer-local variable. A `:before`
   advice on `skk-henkan` clears it when `skk-henkan-list` is empty (a new
   conversion), and a `:filter-return` advice on `skk-henkan-in-minibuff`

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize the usage log written by skk-zenz.el (`skk-zenz-log-file').
 
-Usage: scripts/usage_report.py LOG [--examples]
+Usage: scripts/usage_report.py LOG [--examples] [--rerank-cases {contextual,all}]
 
 Sections:
   sources    where confirmed words came from, by reading length
@@ -11,7 +11,10 @@ Sections:
              and how often a learned boost applied
 --examples lists confirmations where zenz was asked but its first candidate
 was not the confirmed word.
+--rerank-cases lists readings with a missed first choice or multiple
+confirmed dictionary words. Ranks in this section start at one.
 """
+import argparse
 import json
 import sys
 from collections import Counter, defaultdict
@@ -119,12 +122,47 @@ def show_examples(records):
                   f" zenz={z['candidates'][:3]}")
 
 
+def show_rerank_cases(records, scope):
+    groups = defaultdict(list)
+    for r in records:
+        x = r.get("rerank", {})
+        if r["source"] != "dictionary" or x.get("status") != "ok":
+            continue
+        if scope == "contextual" and x.get("baseline") != "ok":
+            continue
+        if x["rank-before"] is None or x["rank-after"] is None or not x["top"]:
+            continue
+        groups[r["key"], r["okurigana"]].append(r)
+
+    print(f"\n## rerank cases ({scope}, {sum(map(len, groups.values()))} dictionary confirmations)")
+    cases = []
+    for (key, okuri), group in groups.items():
+        misses = sum(r["rerank"]["rank-after"] > 0 for r in group)
+        if misses or len({r["word"] for r in group}) > 1:
+            cases.append((misses, key, okuri, group))
+    if not cases:
+        print("No matching readings.")
+    for misses, key, okuri, group in sorted(cases, key=lambda c: (-c[0], c[1], c[2])):
+        print(f"[{key}{' / ' + okuri if okuri else ''}] {misses}/{len(group)} missed first choice")
+        counts = Counter()
+        for r in group:
+            x = r["rerank"]
+            counts[x.get("baseline", "-"), x["top"][0], r["word"],
+                   x["rank-before"] + 1, x["rank-after"] + 1] += 1
+        for (baseline, top, word, before, after), count in counts.most_common():
+            print(f"  top={top}  confirmed={word}  rank={before}->{after}"
+                  f"  count={count}  baseline={baseline}")
+
+
 def main():
-    args = sys.argv[1:]
-    if not args or args[0].startswith("-"):
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description="Summarize the skk-zenz usage log.")
+    parser.add_argument("log", metavar="LOG")
+    parser.add_argument("--examples", action="store_true", help="list missed zenz first choices")
+    parser.add_argument("--rerank-cases", choices=("contextual", "all"),
+                        help="show dictionary choices for further comparison")
+    args = parser.parse_args()
     records = []
-    with open(args[0], encoding="utf-8") as f:
+    with open(args.log, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 records.append(json.loads(line))
@@ -134,8 +172,10 @@ def main():
     report_sources(records)
     report_zenz(records)
     report_rerank(records)
-    if "--examples" in args:
+    if args.examples:
         show_examples(records)
+    if args.rerank_cases:
+        show_rerank_cases(records, args.rerank_cases)
 
 
 if __name__ == "__main__":

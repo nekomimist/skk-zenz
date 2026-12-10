@@ -308,6 +308,8 @@ then SKK-JISYO.L; SKK's learning simulated):
       undo events. Keep history separate from the Phase 8 score gaps.
 - [x] Replay the Phase 8 cases and 32 additional ordinary-word controls
       (`scripts/eval_rerank_learn.py --jisyo SKK-JISYO.L --controls`).
+- [x] Extract missed first choices and readings with multiple confirmed
+      words from the usage log to identify cases for further evaluation.
 
 | Method | Personal top-1 | Extra SPC | Rival top-1 | General top-1 |
 |---|---:|---:|---:|---:|
