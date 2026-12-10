@@ -320,6 +320,44 @@ memory only. Disabling learning skips both history lookup and recording.
 Idle and exit saves merge pending example additions and retractions with
 the current file under lock and replace it by rename.
 
+#### Contextual experiment log
+
+`skk-zenz-contextual-log-file` optionally appends UTF-8 JSON Lines to a
+separate file. Nil disables it; t selects `skk-zenz-contextual.jsonl` in
+`user-emacs-directory`. A file name selects another destination. Both
+learning and usage logging can be off. Every line carries schema
+`version` 1, an `event`, a conversion `id`, and Unix `time`.
+
+- `rank` records a contextual ranking attempt for an eligible dictionary
+  list. It includes the client version, scoring model identity, DDSKK
+  key, typed okurigana, limit, threshold and learning setting.
+  `dictionary` is the original sequence of words stripped of annotations,
+  including duplicates. `candidates` lists the selected stems in order,
+  with raw contextual `z` and neutral `z0` scores, including cache hits.
+  Both scores apply to the stem plus the typed okurigana. Missing or
+  non-finite scores are null. `context` is a boolean (null if the server
+  was unavailable). `status` is `ok` for calibrated ranking, `raw` for
+  neutral-score fallback, or `unscorable`, `timeout`, `error` or
+  `unavailable` for dictionary order. `top` and `top_index` identify
+  the head of the reranked list and its zero-based position in the
+  original dictionary list.
+- `confirm` references the rank ID once DDSKK completes a confirmation.
+  It includes the confirmed `word` and its original dictionary `index`
+  (null for an outside choice). `example` is the history ID if this
+  confirmation was learned, otherwise null. A canceled ranking has no
+  confirm event. A successful DDSKK `undo` references the same rank ID.
+  Switching the log off or to another path stops events for the old path.
+- `rank.history` lists the IDs of the examples available for voting,
+  newest first. A rank during undo can precede the undo line because DDSKK
+  requests fresh candidates while undo is running. Its history already
+  excludes the example being retracted. IDs without a matching confirm
+  can come from learning before or outside this recording.
+
+For a comparison, hold the recorded candidate pools and choices fixed,
+predict before applying each confirmation, and allow a warm-up period
+for each reading. The log contains no source sentences and cannot supply
+scores for a new model or an unscored candidate.
+
 ### Learning
 - Words confirmed from candidates for long readings (trigger a) are not
   learned. These are usually whole phrases that would clutter the personal

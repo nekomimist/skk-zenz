@@ -187,6 +187,7 @@ zenz が知らない語を個人辞書に入れた 11 の読みで試すと、�
 | `skk-zenz-rerank-learn` | `t` | `promote` と `mix` はスコアの差を、`contextual` は文脈別の確定履歴を学習に使う。 |
 | `skk-zenz-rerank-learn-file` | `~/.emacs.d/skk-zenz-rerank.eld` | `skk-zenz-rerank-learn` で覚えた内容を保存するファイル。`nil` なら保存せず、Emacs を終了すると忘れる。 |
 | `skk-zenz-log-file` | `nil` | 使用ログを追記するファイル。`nil` なら記録しない。 |
+| `skk-zenz-contextual-log-file` | `nil` | `contextual` の実験ログの保存先。`t` で標準の保存先を使う。ファイル名も指定できる。 |
 
 最近の x86_64 CPU で 4 スレッドを使う場合、変換にかかる時間は短い読みで約 20 ms、20 文字程度の読みで 60〜130 ms です。
 候補の数を増やすほど時間がかかります。
@@ -231,6 +232,21 @@ python3 scripts/usage_report.py ~/.skk-zenz-usage.jsonl --rerank-cases contextua
 読みと送り仮名ごとに、先頭候補、確定語、並べ替え前後の順位（1 位から）、確定回数を表示します。
 `contextual` は文脈なしの採点にも成功した変換に絞ります。
 以前のログやほかの方式も含めるには、`--rerank-cases all` を指定してください。
+
+### 文脈別の並べ替えを検証する
+
+`contextual` を使っているとき、次の設定で実験ログを有効にできます。
+
+```elisp
+(setq skk-zenz-contextual-log-file t)
+```
+
+Emacs の設定ディレクトリ（`user-emacs-directory`）に `skk-zenz-contextual.jsonl` ができます。
+収集を止めるには `nil` を指定します。使用ログと学習辞書はそれぞれ独立しています。
+
+並べ替えのたびに、読み、辞書順、各候補の文脈あり・なしのスコア、先頭に出した語を記録します。
+確定語と確定の取り消しは、対応する並べ替えと同じ ID で記録します。
+前後の文章は保存しません。記録済みの候補について、モデルを起動せずに別の計算式を試せます。
 
 ### うまく動かないとき
 

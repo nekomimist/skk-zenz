@@ -310,6 +310,8 @@ then SKK-JISYO.L; SKK's learning simulated):
       (`scripts/eval_rerank_learn.py --jisyo SKK-JISYO.L --controls`).
 - [x] Extract missed first choices and readings with multiple confirmed
       words from the usage log to identify cases for further evaluation.
+- [x] Capture contextual scores and linked confirm/undo events for offline
+      comparison on the same candidate pool and observed choices.
 
 | Method | Personal top-1 | Extra SPC | Rival top-1 | General top-1 |
 |---|---:|---:|---:|---:|

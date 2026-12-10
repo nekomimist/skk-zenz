@@ -242,6 +242,14 @@ reading.  The context around the reading is not recorded.  Summarize the
 file with scripts/usage_report.py to tune the settings."
   :type '(choice (const :tag "Off" nil) file))
 
+(defcustom skk-zenz-contextual-log-file nil
+  "Where to log contextual ranking experiments, or nil to disable.
+Set to t for skk-zenz-contextual.jsonl under `user-emacs-directory',
+or to a file name.  Records include candidate scores, confirmed words,
+and successful undos.  The surrounding text is never recorded."
+  :type '(choice (const :tag "Off" nil)
+                 (const :tag "File in the Emacs directory" t) file))
+
 (defcustom skk-zenz-debug nil
   "If non-nil, log protocol traffic and failures to *Messages*."
   :type 'boolean)
@@ -279,10 +287,11 @@ alist of (TEXT . SCORE) with zenz scores before any boost.  Used by
 `skk-zenz-rerank-learn'.")
 
 (defvar-local skk-zenz--context-pending nil
-  "Contextual search awaiting confirmation: (STORE KEY PROFILE WORDS).")
+  "Contextual search awaiting confirmation: (STORE KEY PROFILE WORDS TRACE).
+TRACE is the optional experiment log reference (FILE . ID).")
 
 (defvar-local skk-zenz--context-undo nil
-  "Last learned event and its DDSKK undo identity: (HENKAN-LIST STORE KEY ID).")
+  "Undo data for the last confirmation: (HENKAN-LIST STORE KEY ID TRACE).")
 
 (defvar skk-zenz--undoing nil
   "Event ID temporarily omitted from voting during a DDSKK undo.")
@@ -1058,6 +1067,60 @@ Return WORDS unchanged if KEY is not eligible or scoring fails."
           result))
     words))
 
+(cl-defstruct (skk-zenz--trace-scores (:constructor skk-zenz--make-trace-scores))
+  file context raw neutral)
+(defvar skk-zenz--trace-serial 0)
+
+(defun skk-zenz--trace-file ()
+  "Return the absolute name of the enabled contextual log, or nil."
+  (pcase skk-zenz-contextual-log-file
+    ('t (locate-user-emacs-file "skk-zenz-contextual.jsonl"))
+    ((pred stringp) (expand-file-name skk-zenz-contextual-log-file))))
+
+(defun skk-zenz--trace-write (ref event fields)
+  "Append EVENT and FIELDS for log reference REF, returning REF on success."
+  (when (and ref (equal (car ref) (skk-zenz--trace-file)))
+    (condition-case err
+        (let* ((file (car ref))
+               (coding-system-for-write 'utf-8-unix)
+               (record `((version . 1) (event . ,event) (id . ,(cdr ref))
+                         (time . ,(float-time)) ,@fields))
+               (line (concat (skk-zenz--json-encode record) "\n")))
+          (with-file-modes #o700 (make-directory (file-name-directory file) t))
+          (with-file-modes #o600 (write-region line nil file t 'silent))
+          ref)
+      (error (message "skk-zenz: cannot write contextual log: %s" (error-message-string err))
+             nil))))
+
+(defun skk-zenz--trace-number (score)
+  "Return finite SCORE, or the JSON null marker."
+  (if (and (numberp score) (< -1.0e+INF score 1.0e+INF)) score :null))
+
+(defun skk-zenz--trace-rank (group words pool scores history top status)
+  "Record GROUP's dictionary WORDS, selected POOL and SCORES.
+HISTORY contains the examples seen by the ranker.  TOP and STATUS
+describe the result.  Return a log reference for confirmation."
+  (let* ((id (format "%s-%d-%d" (format-time-string "%s%N" before-init-time)
+                     (emacs-pid) (cl-incf skk-zenz--trace-serial)))
+         (raw (skk-zenz--trace-scores-raw scores))
+         (neutral (skk-zenz--trace-scores-neutral scores))
+         (candidates (cl-loop for word in pool
+                              collect `((word . ,word)
+                                        (z . ,(skk-zenz--trace-number (pop raw)))
+                                        (z0 . ,(skk-zenz--trace-number (pop neutral)))))))
+    (skk-zenz--trace-write
+     (cons (skk-zenz--trace-scores-file scores) id) "rank"
+     `((client . ,skk-zenz-version) (model . ,(or (car group) :null))
+       (key . ,(nth 1 group)) (okurigana . ,(nth 2 group))
+       (context . ,(or (skk-zenz--trace-scores-context scores) :null))
+       (limit . ,skk-zenz-rerank-limit) (threshold . ,skk-zenz-rerank-threshold)
+       (learn . ,(if skk-zenz-rerank-learn t :false))
+       (history . ,(vconcat (mapcar (lambda (example) (vconcat (car example))) history)))
+       (dictionary . ,(vconcat (mapcar #'skk-zenz--word-text words)))
+       (candidates . ,(vconcat candidates)) (top . ,(skk-zenz--word-text top))
+       (top_index . ,(skk-zenz--rank top words))
+       (status . ,(symbol-name status))))))
+
 (defun skk-zenz--neutral-scores (proc kana texts raw empty deadline)
   "Get neutral scores for KANA and TEXTS from PROC before DEADLINE.
 When EMPTY, RAW already contains the requested scores."
@@ -1075,10 +1138,11 @@ When EMPTY, RAW already contains the requested scores."
                      missing scores)))))
     (mapcar (lambda (text) (gethash (cons kana text) cache)) texts)))
 
-(defun skk-zenz--context-score (proc reading pool history)
+(defun skk-zenz--context-score (proc reading pool history &optional trace)
   "Score POOL for READING using PROC and HISTORY.
 Return (BEST PROFILE) when the head and a rival could be scored.
-Record the total scoring time in `skk-zenz--last-call'."
+Record the total scoring time in `skk-zenz--last-call'.
+When TRACE is supplied, retain the scores for the experiment log."
   (let* ((kana (car reading))
          (okuri (cdr reading))
          (texts (mapcar (lambda (word) (concat word okuri)) pool))
@@ -1090,6 +1154,9 @@ Record the total scoring time in `skk-zenz--last-call'."
          (raw (skk-zenz--score kana left right texts skk-zenz-rerank-timeout proc))
          (scores (seq-filter (lambda (pair) (> (cdr pair) -1.0e+INF))
                              (cl-mapcar #'cons pool raw))))
+    (when trace
+      (setf (skk-zenz--trace-scores-context trace) (if empty :false t)
+            (skk-zenz--trace-scores-raw trace) raw))
     (when (and (cdr scores) (equal (caar scores) (car pool)))
       (let* ((profile (unless empty (skk-zenz--distribution scores)))
              (neutral (skk-zenz--neutral-scores proc kana texts raw empty deadline))
@@ -1100,6 +1167,7 @@ Record the total scoring time in `skk-zenz--last-call'."
                        (skk-zenz--context-winner scores aligned
                                                  skk-zenz-rerank-threshold profile history)
                      (car (skk-zenz--rerank-words (mapcar #'car scores) scores)))))
+        (when trace (setf (skk-zenz--trace-scores-neutral trace) neutral))
         (setq skk-zenz--last-call (list :status 'ok :ms (round (* 1000 (- (float-time) start)))
                                         :baseline (if complete 'ok 'raw)))
         (list best profile)))))
@@ -1109,34 +1177,44 @@ Record the total scoring time in `skk-zenz--last-call'."
   (if-let* (((skk-zenz--scorable-text (car words)))
             ((>= skk-zenz-rerank-limit 2))
             (all (delete-dups (delq nil (mapcar #'skk-zenz--scorable-text words))))
-            ((cdr all))
-            (proc (skk-zenz--ensure-process)))
-      (let* ((store (and skk-zenz-rerank-learn
+            ((cdr all)))
+      (let* ((trace (when-let* ((file (skk-zenz--trace-file)))
+                      (skk-zenz--make-trace-scores :file file)))
+             (proc (skk-zenz--ensure-process))
+             (store (and proc skk-zenz-rerank-learn
                          (condition-case err
                              (skk-zenz--history-store skk-zenz-rerank-learn-file)
                            (error (message "skk-zenz: %s" (error-message-string err))
                                   nil))))
-             (group (and store (list (or (process-get proc 'skk-zenz-model)
-                                         ;; The server may predate reloading the client.
-                                         (skk-zenz--scoring-model (process-command proc)))
-                                     (substring-no-properties key)
-                                     (substring-no-properties (cdr reading)))))
+             (group (and (or store trace)
+                         (list (and proc (or (process-get proc 'skk-zenz-model)
+                                             (skk-zenz--scoring-model (process-command proc))))
+                               (substring-no-properties key)
+                               (substring-no-properties (cdr reading)))))
              (examples (and store (gethash group (skk-zenz--history-store-table store))))
              (history (if skk-zenz--undoing
                           (cl-remove skk-zenz--undoing examples :test #'equal :key #'car)
                         examples))
              (pool (skk-zenz--context-pool all history skk-zenz-rerank-limit))
-             (choice (skk-zenz--context-score proc reading pool history))
+             (choice (and proc (skk-zenz--context-score proc reading pool history trace)))
              (best (and choice (seq-find (lambda (w) (equal (skk-zenz--scorable-text w)
                                                             (car choice)))
                                          words)))
              (result (if (and best (not (eq best (car words))))
                          (cons best (remq best words))
-                       words)))
+                       words))
+             (ref (when trace
+                    (skk-zenz--trace-rank
+                     group words pool trace history (car result)
+                     (cond ((not proc) 'unavailable)
+                           (choice (plist-get skk-zenz--last-call :baseline))
+                           ((eq (plist-get skk-zenz--last-call :status) 'ok) 'unscorable)
+                           (t (plist-get skk-zenz--last-call :status)))))))
         ;; DDSKK can destructively remove the confirmed word from its list.
-        (when (and choice store)
-          (setq skk-zenz--context-pending (list store group (cadr choice) (copy-sequence words))))
-        (when skk-zenz-log-file
+        (when (or (and choice store) ref)
+          (setq skk-zenz--context-pending
+                (list (and choice store) group (cadr choice) (copy-sequence words) ref)))
+        (when (and proc skk-zenz-log-file)
           (skk-zenz--note key :rerank
                           `(:before ,(mapcar #'skk-zenz--word-text words)
                             :after ,(mapcar #'skk-zenz--word-text result)
@@ -1319,28 +1397,39 @@ as `:before' advice on `skk-kakutei'."
       (let ((new (skk-get-last-henkan-datum 'henkan-list)))
         (unless (eq old new)
           (setq skk-zenz--context-undo nil)
-          (pcase-let ((`(,store ,group ,profile ,words) pending))
-            (when (and store skk-zenz-rerank-learn
-                       (eq skk-zenz-rerank-method 'contextual)
-                       (equal (cdr group) (list key okuri))
-                       (stringp word) (member word words))
-              (when-let* ((text (skk-zenz--scorable-text word)))
-                (let ((id (list (float-time) (emacs-pid) (cl-incf skk-zenz--history-serial))))
-                  (skk-zenz--change-example store group (list id text profile))
-                  (setq skk-zenz--context-undo (list new store group id)))))))))))
+          (pcase-let ((`(,store ,group ,profile ,words ,ref) pending))
+            (when (and (stringp word) (equal (cdr group) (list key okuri)))
+              (let (id)
+                (when-let* (((and store skk-zenz-rerank-learn
+                                  (eq skk-zenz-rerank-method 'contextual)
+                                  (member word words)))
+                            (text (skk-zenz--scorable-text word)))
+                  (setq id (list (float-time) (emacs-pid) (cl-incf skk-zenz--history-serial)))
+                  (skk-zenz--change-example store group (list id text profile)))
+                (when ref
+                  (setq ref (skk-zenz--trace-write
+                             ref "confirm"
+                             `((word . ,(skk-zenz--word-text word))
+                               (index . ,(skk-zenz--rank word words))
+                               (example . ,(if id (vconcat id) :null))))))
+                (when (or id ref)
+                  (setq skk-zenz--context-undo (list new store group id ref)))))))))))
 
 (defun skk-zenz--context-undo (original)
   "Run DDSKK undo ORIGINAL and retract the corresponding confirmation."
-  (pcase-let* ((`(,identity ,store ,group ,id) skk-zenz--context-undo)
-               (skk-zenz--undoing (and (eq identity (skk-get-last-henkan-datum 'henkan-list)) id)))
-    (if (null skk-zenz--undoing)
+  (pcase-let* ((undo skk-zenz--context-undo)
+               (`(,identity ,store ,group ,id ,ref) undo)
+               (matches (and undo (eq identity (skk-get-last-henkan-datum 'henkan-list))))
+               (skk-zenz--undoing (and matches id)))
+    (if (not matches)
         (funcall original)
       (let (finished)
         (unwind-protect
             (prog1 (funcall original)
               (setq finished t)
-              (skk-zenz--change-example store group (list id nil nil))
-              (when (equal id (nth 3 skk-zenz--context-undo))
+              (when id (skk-zenz--change-example store group (list id nil nil)))
+              (when ref (skk-zenz--trace-write ref "undo" nil))
+              (when (eq undo skk-zenz--context-undo)
                 (setq skk-zenz--context-undo nil)))
           ;; DDSKK confirms again when undo signals an error or quit.
           (unless finished (setq skk-zenz--context-pending nil)))))))
@@ -1371,7 +1460,10 @@ Used as `:before' advice on `skk-henkan'."
   "Record WORD registered in the minibuffer and return it.
 Used as `:filter-return' advice on `skk-henkan-in-minibuff'."
   (when (stringp word)
-    (setq skk-zenz--context-pending nil)
+    (if (nth 4 skk-zenz--context-pending)
+        ;; Keep the link to the ranking, but do not learn a registration.
+        (setcar skk-zenz--context-pending nil)
+      (setq skk-zenz--context-pending nil))
     (skk-zenz--note skk-henkan-key :registered word))
   word)
 
